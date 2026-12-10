@@ -53,14 +53,14 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   // ── Step 1: Check Email in users table ────────────────────────────────────
   Future<void> _checkEmail() async {
     if (!_emailFormKey.currentState!.validate()) return;
-    final email = _emailCtrl.text.trim();
+    final email = _emailCtrl.text.trim().toLowerCase();
     setState(() => _loading = true);
 
     try {
       final userRow = await Supabase.instance.client
           .from('users')
           .select('uid, email, name')
-          .ilike('email', email)
+          .eq('email', email)
           .maybeSingle();
 
       if (!mounted) return;

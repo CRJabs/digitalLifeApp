@@ -108,23 +108,17 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     setState(() => _loading = true);
 
     try {
-      // 1. Overwrite the old password in public.users table
-      await Supabase.instance.client
-          .from('users')
-          .update({'password': newPassword})
-          .ilike('email', _verifiedEmail!);
+      // Atomically update both public.users and auth.users via SECURITY DEFINER RPC
+      final updated = await Supabase.instance.client.rpc(
+        'reset_password_by_email',
+        params: {
+          'user_email': _verifiedEmail!.trim().toLowerCase(),
+          'new_password': newPassword,
+        },
+      );
 
-      // 2. Attempt RPC sync if present in database
-      try {
-        await Supabase.instance.client.rpc(
-          'reset_password_by_email',
-          params: {
-            'user_email': _verifiedEmail!,
-            'new_password': newPassword,
-          },
-        );
-      } catch (rpcErr) {
-        debugPrint('RPC reset_password_by_email notice: $rpcErr');
+      if (updated != true) {
+        throw Exception('Account not found or password could not be updated.');
       }
 
       if (!mounted) return;

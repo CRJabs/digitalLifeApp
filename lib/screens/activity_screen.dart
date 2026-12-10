@@ -103,10 +103,12 @@ class _ActivityScreenState extends State<ActivityScreen> {
   bool _isLoading = true;
   String? _error;
 
+  int _lastEventsVersion = -1;
+
   @override
   void initState() {
     super.initState();
-    _fetchEvents();
+    _syncFromCacheOrFetch();
     // Rebuild and refresh when attendee check-in or events change via central AttendeeService
     AttendeeService().addListener(_onAttendeeUpdate);
   }
@@ -135,6 +137,34 @@ class _ActivityScreenState extends State<ActivityScreen> {
   }
 
   void _onAttendeeUpdate() {
+    final service = AttendeeService();
+    if (service.eventsVersion != _lastEventsVersion) {
+      _syncFromCacheOrFetch();
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _syncFromCacheOrFetch() {
+    final service = AttendeeService();
+    if (service.cachedEvents.isNotEmpty) {
+      _lastEventsVersion = service.eventsVersion;
+      final fetchedEvents = service.cachedEvents
+          .map((json) => SupabaseEvent.fromJson(Map<String, dynamic>.from(json as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        _events = fetchedEvents;
+        _ratingFeedbacks = Map<String, String?>.from(service.ratingFeedbacks);
+        _isLoading = false;
+        _error = null;
+        final categories = _getCategories(fetchedEvents);
+        for (final category in categories) {
+          _expanded.putIfAbsent(category, () => true);
+        }
+      });
+      return;
+    }
     _fetchEvents();
   }
 
@@ -224,7 +254,8 @@ class _ActivityScreenState extends State<ActivityScreen> {
               'answered_gforms': true,
             });
         
-        // Refresh events and ratings
+        // Refresh central feedback cache & view
+        await AttendeeService().refreshCompletedFeedback();
         await _fetchEvents();
       }
     } catch (e) {

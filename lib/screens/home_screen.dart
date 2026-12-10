@@ -79,6 +79,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _dbCarouselItems.isNotEmpty ? _dbCarouselItems : _placeholderCarouselItems;
 
   RealtimeChannel? _carouselChannel;
+  Timer? _carouselDebounce;
+  int _lastEventsVersion = -1;
 
   @override
   void initState() {
@@ -91,7 +93,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (widget.isActive) {
       _startCarouselTimer();
     }
-    _fetchTodaysEvents();
+    _syncTodaysEventsFromCache();
   }
 
   @override
@@ -110,6 +112,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _carouselChannel?.unsubscribe();
+    _carouselDebounce?.cancel();
     _carouselTimer?.cancel();
     _carouselController.dispose();
     _dualCardController.dispose();
@@ -126,16 +129,49 @@ class _HomeScreenState extends State<HomeScreen> {
           event: PostgresChangeEvent.all,
           schema: 'public',
           table: 'carousel_items',
-          callback: (_) => _fetchCarouselItems(),
+          callback: (_) {
+            _carouselDebounce?.cancel();
+            _carouselDebounce = Timer(const Duration(milliseconds: 500), () {
+              _fetchCarouselItems();
+            });
+          },
         )
         .subscribe();
   }
 
   void _onAttendeeUpdate() {
-    _fetchTodaysEvents();
-    if (mounted) setState(() {});
+    final service = AttendeeService();
+    if (service.eventsVersion != _lastEventsVersion) {
+      _syncTodaysEventsFromCache();
+    } else if (mounted) {
+      setState(() {});
+    }
   }
   void _onProfileUpdate() => setState(() {});
+
+  void _syncTodaysEventsFromCache() {
+    final service = AttendeeService();
+    _lastEventsVersion = service.eventsVersion;
+    final cached = service.cachedEvents;
+    if (cached.isEmpty) {
+      _fetchTodaysEvents();
+      return;
+    }
+    final today = DateTime.now();
+    final todayStr =
+        '${today.year}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
+    final todays = cached
+        .where((e) => (e['date'] as String?) == todayStr)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList()
+      ..sort((a, b) => (a['startTime'] as String? ?? '').compareTo(b['startTime'] as String? ?? ''));
+    if (mounted) {
+      setState(() {
+        _todayEvents = todays;
+        _todayEventsLoading = false;
+      });
+    }
+  }
 
   Future<void> _fetchCarouselItems() async {
     try {

@@ -99,6 +99,15 @@ class AttendeeService extends ChangeNotifier {
   /// Event IDs where the student has completed both rating + written feedback.
   Set<String> completedFeedbackEventIds = {};
 
+  /// Map of eventId -> feedback_text from event_ratings for the current user.
+  Map<String, String?> ratingFeedbacks = {};
+
+  /// Cached events list shared across HomeScreen, ActivityScreen, and FinesScreen.
+  List<dynamic> get cachedEvents => List.unmodifiable(_cachedEvents);
+
+  /// Monotonically incremented whenever [_cachedEvents] or feedback state updates.
+  int eventsVersion = 0;
+
   /// Torchbearer points earned.
   double torchbearerPoints = 0.0;
 
@@ -111,6 +120,7 @@ class AttendeeService extends ChangeNotifier {
   RealtimeChannel? _finesNoticeChannel;
   RealtimeChannel? _eventsChannel;
   Timer? _dayCheckTimer;
+  Timer? _eventsDebounceTimer;
   DateTime? _lastCheckedDay;
   String? _currentEmail;
   List<dynamic> _cachedEvents = [];
@@ -122,9 +132,10 @@ class AttendeeService extends ChangeNotifier {
   /// Start listening for attendee changes for [email].
   /// Call this after a successful login, once the user profile is loaded.
   Future<void> startListening(String email) async {
-    if (email.isEmpty) return;
-    if (_currentEmail == email) return; // already listening
-    _currentEmail = email;
+    final cleanEmail = email.trim().toLowerCase();
+    if (cleanEmail.isEmpty) return;
+    if (_currentEmail == cleanEmail) return; // already listening
+    _currentEmail = cleanEmail;
     _cachedMissingChecks = null;
 
     // Listen for auth state transitions to resubscribe or clear automatically
@@ -133,26 +144,28 @@ class AttendeeService extends ChangeNotifier {
       if (data.event == AuthChangeEvent.signedOut) {
         stopListening();
       } else if (session?.user.email != null &&
-          session!.user.email!.isNotEmpty &&
-          session.user.email != _currentEmail) {
+          session!.user.email!.trim().isNotEmpty &&
+          session.user.email!.trim().toLowerCase() != _currentEmail) {
         startListening(session.user.email!);
       }
     });
 
-    // Load initial records
-    await _fetchAll(email);
-    await _fetchCompletedFeedback(email);
+    // Load independent initial datasets in parallel (1 round-trip instead of 6)
+    await Future.wait([
+      _fetchAll(cleanEmail, notify: false),
+      _fetchCompletedFeedback(cleanEmail, notify: false),
+      _fetchCachedEvents(),
+      _fetchActiveNotice(notify: false),
+    ]);
 
-    // Calculate initial dues & fetch notice
-    await _fetchCachedEvents();   // must be before refreshDues
-    await refreshDues();
-    await _fetchTorchbearerPoints(email);
-    await _fetchActiveNotice();
+    // Recompute local dues and sync both outstanding_dues & total_points in 1 query
+    await refreshDues(notify: false);
+    notifyListeners();
 
     // Subscribe to realtime attendee updates
     _channel?.unsubscribe();
     _channel = Supabase.instance.client
-        .channel('attendees:$email')
+        .channel('attendees:$cleanEmail')
         .onPostgresChanges(
           event: PostgresChangeEvent.all,
           schema: 'public',
@@ -160,7 +173,7 @@ class AttendeeService extends ChangeNotifier {
           filter: PostgresChangeFilter(
             type: PostgresChangeFilterType.eq,
             column: 'student_email',
-            value: email,
+            value: cleanEmail,
           ),
           callback: (payload) => _handleChange(payload),
         )
@@ -178,7 +191,7 @@ class AttendeeService extends ChangeNotifier {
         )
         .subscribe();
 
-    // Subscribe to realtime events changes
+    // Subscribe to realtime events changes with jittered debounce to avoid 5,000-client thundering herd
     _eventsChannel?.unsubscribe();
     _eventsChannel = Supabase.instance.client
         .channel('events')
@@ -186,18 +199,22 @@ class AttendeeService extends ChangeNotifier {
           event: PostgresChangeEvent.all,
           schema: 'public',
           table: 'events',
-          callback: (_) async {
-            dev.log('AttendeeService — events changed, refetching and recalculating dues');
-            _cachedMissingChecks = null;
-            await _fetchCachedEvents();
-            await refreshDues();
+          callback: (_) {
+            _eventsDebounceTimer?.cancel();
+            final jitterMs = 400 + (cleanEmail.hashCode.abs() % 1200);
+            _eventsDebounceTimer = Timer(Duration(milliseconds: jitterMs), () async {
+              dev.log('AttendeeService — events changed, refetching and recalculating dues');
+              _cachedMissingChecks = null;
+              await _fetchCachedEvents();
+              await refreshDues();
+            });
           },
         )
         .subscribe();
 
     _startDayCheckTimer();
 
-    dev.log('AttendeeService — subscribed for email: $email');
+    dev.log('AttendeeService — subscribed for email: $cleanEmail');
   }
 
   /// Stop listening and clear state. Call on sign-out.
@@ -210,6 +227,8 @@ class AttendeeService extends ChangeNotifier {
     _eventsChannel = null;
     _dayCheckTimer?.cancel();
     _dayCheckTimer = null;
+    _eventsDebounceTimer?.cancel();
+    _eventsDebounceTimer = null;
     _lastCheckedDay = null;
     _currentEmail = null;
     _authSub?.cancel();
@@ -218,9 +237,11 @@ class AttendeeService extends ChangeNotifier {
     attendeesByEvent.clear();
     recentActivity.clear();
     _cachedEvents.clear();
+    eventsVersion++;
     outstandingDues = 0.0;
     torchbearerPoints = 0.0;
     completedFeedbackEventIds.clear();
+    ratingFeedbacks.clear();
     studentNotice = '';
     notifyListeners();
   }
@@ -230,81 +251,65 @@ class AttendeeService extends ChangeNotifier {
 
   Future<void> refreshCompletedFeedback() async {
     if (_currentEmail != null) {
-      await _fetchCompletedFeedback(_currentEmail!);
+      await _fetchCompletedFeedback(_currentEmail!, notify: false);
       await refreshDues();
-      await _fetchTorchbearerPoints(_currentEmail!);
     }
   }
 
-  Future<void> _fetchCompletedFeedback(String email) async {
+  Future<void> _fetchCompletedFeedback(String email, {bool notify = true}) async {
     try {
       final data = await Supabase.instance.client
           .from('event_ratings')
-          .select('event_id')
-          .eq('student_email', email)
-          .not('feedback_text', 'is', null);
+          .select('event_id, feedback_text')
+          .eq('student_email', email);
 
-      completedFeedbackEventIds = (data as List)
-          .map((r) => r['event_id'].toString())
-          .toSet();
-      notifyListeners();
+      final completed = <String>{};
+      final feedbackMap = <String, String?>{};
+      for (final r in (data as List)) {
+        final evId = r['event_id'].toString();
+        final fb = r['feedback_text'] as String?;
+        feedbackMap[evId] = fb;
+        if (fb != null) {
+          completed.add(evId);
+        }
+      }
+      completedFeedbackEventIds = completed;
+      ratingFeedbacks = feedbackMap;
+      eventsVersion++;
+      if (notify) notifyListeners();
     } catch (e) {
       dev.log('AttendeeService — _fetchCompletedFeedback error: $e');
     }
   }
 
-  Future<void> _fetchTorchbearerPoints(String email) async {
-    try {
-      // 1. Primary: sync from student_fines_view where total_points is accurately
-      // calculated by recalculate_student_fines based on attended AND rated events.
-      final row = await Supabase.instance.client
-          .from('student_fines_view')
-          .select('total_points')
-          .ilike('student_email', email)
-          .maybeSingle();
+  double _computeFallbackPoints() {
+    double total = 0.0;
+    for (final eventJson in _cachedEvents) {
+      final eventId = eventJson['id'] as String;
+      final providePoints = eventJson['providePoints'] as bool? ?? false;
+      if (!providePoints) continue;
+      if (!completedFeedbackEventIds.contains(eventId)) continue;
 
-      if (row != null && row['total_points'] != null) {
-        torchbearerPoints = (row['total_points'] as num).toDouble();
-        dev.log('AttendeeService — torchbearerPoints (from view): $torchbearerPoints');
-        notifyListeners();
-        return;
-      }
+      final attendee = recordFor(eventId);
+      if (attendee == null) continue;
 
-      // 2. Fallback: calculate directly for rated events where all configured sessions are attended
-      double total = 0.0;
-      for (final eventJson in _cachedEvents) {
-        final eventId = eventJson['id'] as String;
-        final providePoints = eventJson['providePoints'] as bool? ?? false;
-        if (!providePoints) continue;
+      final morningInReq = eventJson['morningIn'] as bool? ?? false;
+      final morningOutReq = eventJson['morningOut'] as bool? ?? false;
+      final afternoonInReq = eventJson['afternoonIn'] as bool? ?? false;
+      final afternoonOutReq = eventJson['afternoonOut'] as bool? ?? false;
 
-        // User MUST have completed rating/feedback for this event
-        if (!completedFeedbackEventIds.contains(eventId)) continue;
+      final hasAny = morningInReq || morningOutReq || afternoonInReq || afternoonOutReq;
+      if (!hasAny) continue;
 
-        final attendee = recordFor(eventId);
-        if (attendee == null) continue;
+      if (morningInReq && !attendee.morningIn) continue;
+      if (morningOutReq && !attendee.morningOut) continue;
+      if (afternoonInReq && !attendee.afternoonIn) continue;
+      if (afternoonOutReq && !attendee.afternoonOut) continue;
 
-        final morningInReq = eventJson['morningIn'] as bool? ?? false;
-        final morningOutReq = eventJson['morningOut'] as bool? ?? false;
-        final afternoonInReq = eventJson['afternoonIn'] as bool? ?? false;
-        final afternoonOutReq = eventJson['afternoonOut'] as bool? ?? false;
-
-        final hasAny = morningInReq || morningOutReq || afternoonInReq || afternoonOutReq;
-        if (!hasAny) continue;
-
-        if (morningInReq && !attendee.morningIn) continue;
-        if (morningOutReq && !attendee.morningOut) continue;
-        if (afternoonInReq && !attendee.afternoonIn) continue;
-        if (afternoonOutReq && !attendee.afternoonOut) continue;
-
-        final pts = (eventJson['pointsAwarded'] as num?)?.toDouble() ?? 0.0;
-        total += pts;
-      }
-      torchbearerPoints = total;
-      dev.log('AttendeeService — torchbearerPoints (fallback): $torchbearerPoints');
-      notifyListeners();
-    } catch (e) {
-      dev.log('AttendeeService — fetchTorchbearerPoints error: $e');
+      final pts = (eventJson['pointsAwarded'] as num?)?.toDouble() ?? 0.0;
+      total += pts;
     }
+    return total;
   }
 
   void _startDayCheckTimer() {
@@ -327,39 +332,43 @@ class AttendeeService extends ChangeNotifier {
   }
 
   /// Computes outstanding dues from the in-memory getMissingChecks() result
-  /// and notifies listeners. This is always accurate regardless of whether
-  /// the attendees.student_email column has been backfilled.
-  void _recomputeDues() {
+  /// and notifies listeners.
+  void _recomputeDues({bool notify = true}) {
     outstandingDues = getMissingChecks()
         .fold(0.0, (sum, item) => sum + item.totalFine);
     dev.log('AttendeeService — recomputeDues: ₱$outstandingDues');
-    notifyListeners();
+    if (notify) notifyListeners();
   }
 
-  /// Refreshes outstanding dues. Recomputes from in-memory state, then
-  /// syncs with the server-side view.
-  Future<void> refreshDues() async {
-    _recomputeDues();
-    // Sync with server view if student_email is set
-    if (_currentEmail == null || _currentEmail!.isEmpty) return;
+  /// Refreshes outstanding dues and torchbearer points in a single indexed view query.
+  Future<void> refreshDues({bool notify = true}) async {
+    _recomputeDues(notify: false);
+    if (_currentEmail == null || _currentEmail!.isEmpty) {
+      if (notify) notifyListeners();
+      return;
+    }
     try {
       final row = await Supabase.instance.client
           .from('student_fines_view')
-          .select('outstanding_dues')
+          .select('outstanding_dues, total_points')
           .eq('student_email', _currentEmail!)
           .maybeSingle();
       final viewDues = (row?['outstanding_dues'] as num?)?.toDouble();
       if (viewDues != null) {
-        // Ensure server view doesn't exceed accurate client dues for today/past events
-        final localDues = getMissingChecks().fold(0.0, (sum, item) => sum + item.totalFine);
-        final syncedDues = viewDues > localDues ? localDues : viewDues;
-        outstandingDues = syncedDues;
-        dev.log('AttendeeService — refreshDues: updated outstandingDues to ₱$outstandingDues');
-        notifyListeners();
+        final localDues = outstandingDues;
+        outstandingDues = viewDues > localDues ? localDues : viewDues;
       }
+      if (row != null && row['total_points'] != null) {
+        torchbearerPoints = (row['total_points'] as num).toDouble();
+      } else {
+        torchbearerPoints = _computeFallbackPoints();
+      }
+      dev.log('AttendeeService — refreshDues: ₱$outstandingDues, pts: $torchbearerPoints');
     } catch (e) {
       dev.log('AttendeeService — refreshDues view check error: $e');
+      torchbearerPoints = _computeFallbackPoints();
     }
+    if (notify) notifyListeners();
   }
 
   /// Parses 12-hour (e.g. "3:00 PM", "08:30 AM") or 24-hour (e.g. "15:00") time strings
@@ -559,12 +568,12 @@ class AttendeeService extends ChangeNotifier {
 
   // ── Private helpers ──────────────────────────────────────────────────
 
-  Future<void> _fetchAll(String email) async {
+  Future<void> _fetchAll(String email, {bool notify = true}) async {
     try {
       final data = await Supabase.instance.client
           .from('attendees')
           .select('id, eventId, name, morningIn, morningOut, afternoonIn, afternoonOut, created_at, student_email')
-          .ilike('student_email', email);
+          .eq('student_email', email);
 
       final records = (data as List<dynamic>)
           .map((j) => AttendeeRecord.fromJson(j as Map<String, dynamic>))
@@ -577,28 +586,29 @@ class AttendeeService extends ChangeNotifier {
         }
       }
       _cachedMissingChecks = null;
-      notifyListeners();
+      if (notify) notifyListeners();
     } catch (e) {
       dev.log('AttendeeService — fetchAll error: $e');
     }
   }
 
-  /// Fetches and caches the full events list for getMissingChecks().
+  /// Fetches and caches the full events list for all tabs.
   Future<void> _fetchCachedEvents() async {
     try {
       final eventsData = await Supabase.instance.client
           .from('events')
-          .select('id, eventName, date, morningIn, morningOut, afternoonIn, afternoonOut, isCompulsory, isVoid, providePoints, pointsAwarded, morningInTime, morningOutTime, afternoonInTime, afternoonOutTime')
+          .select('id, eventName, location, date, startTime, endTime, category, googleFormsLink, morningIn, morningOut, afternoonIn, afternoonOut, isCompulsory, isVoid, providePoints, pointsAwarded, morningInTime, morningOutTime, afternoonInTime, afternoonOutTime')
           .order('created_at', ascending: false);
       _cachedEvents = eventsData as List<dynamic>;
       _cachedMissingChecks = null;
+      eventsVersion++;
     } catch (e) {
       dev.log('AttendeeService — _fetchCachedEvents error: $e');
     }
   }
 
   /// Fetches the active admin notice from fines_notice.
-  Future<void> _fetchActiveNotice() async {
+  Future<void> _fetchActiveNotice({bool notify = true}) async {
     try {
       final row = await Supabase.instance.client
           .from('fines_notice')
@@ -607,7 +617,7 @@ class AttendeeService extends ChangeNotifier {
           .maybeSingle();
       final newNotice = row?['content'] as String? ?? '';
       studentNotice = newNotice;
-      notifyListeners();
+      if (notify) notifyListeners();
     } catch (e) {
       dev.log('AttendeeService — _fetchActiveNotice error: $e');
     }
@@ -688,12 +698,10 @@ class AttendeeService extends ChangeNotifier {
       }
 
       if (_currentEmail != null) {
-        await _fetchCompletedFeedback(_currentEmail!);
-        await _fetchTorchbearerPoints(_currentEmail!);
+        await _fetchCompletedFeedback(_currentEmail!, notify: false);
       }
-      notifyListeners();
       dev.log('AttendeeService — change handled for eventId: ${record.eventId}');
-      await refreshDues();
+      await refreshDues(notify: true);
     } catch (e) {
       dev.log('AttendeeService — _handleChange error: $e');
     }

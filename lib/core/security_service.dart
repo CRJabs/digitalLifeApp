@@ -19,7 +19,8 @@ class SecurityService {
     // Filter timestamps within the last 24 hours
     final oneDayAgo = now - const Duration(hours: 24).inMilliseconds;
     final activeTimestamps = timestamps
-        .map(int.parse)
+        .map(int.tryParse)
+        .whereType<int>()
         .where((ts) => ts > oneDayAgo)
         .toList();
 
@@ -34,7 +35,8 @@ class SecurityService {
 
     final oneDayAgo = now - const Duration(hours: 24).inMilliseconds;
     final activeTimestamps = timestamps
-        .map(int.parse)
+        .map(int.tryParse)
+        .whereType<int>()
         .where((ts) => ts > oneDayAgo)
         .map((ts) => ts.toString())
         .toList();
@@ -51,7 +53,8 @@ class SecurityService {
 
     final oneDayAgo = now - const Duration(hours: 24).inMilliseconds;
     final activeTimestamps = timestamps
-        .map(int.parse)
+        .map(int.tryParse)
+        .whereType<int>()
         .where((ts) => ts > oneDayAgo)
         .toList();
 
